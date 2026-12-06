@@ -4,41 +4,47 @@
  * One button that does exactly what the Ctrl+Shift+L shortcut does: opens the
  * app's built-in browser pane, and hides it again on the next press.
  *
- * Reuses the app's native action: the click dispatches the chord of the
- * `view.showBrowser` keybind on the window, so the app's own listener runs
- * `toggleBrowserTab()` — the same path a physical Ctrl+Shift+L takes.
+ * WHERE IT LIVES (v2, redesigned desktop UI): a globe button in the left icon
+ * rail, in the plugin group below the built-in destinations. The old v1 slot
+ * (`titleBar.right`) is still mounted by the new shell but parked hidden, so a
+ * button there is invisible; the chat bar's top-right tools (side-panel toggle,
+ * View menu) are hard-coded and take no plugin contributions.
  *
- * WHERE IT LIVES: the `titleBar.right` slot, i.e. INSIDE the app's main right
- * cluster (the one that holds Settings / Layout / HUD mode). That cluster is
- * `-webkit-app-region: no-drag` and is reserved against the window-drag strip
- * of the side panes. The older `titleBar.tools.right` slot is a separate
- * cluster that is NOT reserved, so when a right-hand pane was open (e.g.
- * brand-lean) its drag strip covered the button: no hover, no tooltip, and a
- * click dragged the window.
+ * The rail only takes PAGE destinations (`sidebar.nav` + a `routes` page), not
+ * bare action buttons, so the button points at a tiny page, `/browser-toggle`,
+ * that renders nothing: the moment it mounts it steps back in history to where
+ * the user was and then runs the app's own browser action there. Net effect:
+ * click → the browser opens (or closes) next to the chat you were in.
  *
- * LANGUAGE: the tooltip text comes from the app's own translation of the
- * keybind (`t.keybinds.actions['view.showBrowser']`) through `useI18n`, so it
- * follows the active UI language and re-renders on a language switch.
+ * ACTION: `ctx.runAction('view.showBrowser')`, the public door the app gives
+ * plugins to run a built-in action through the same handler as its keyboard
+ * shortcut (`toggleBrowserTab()`). On hosts without it, falls back to
+ * dispatching the shortcut's chord, which is what v1 did.
+ *
+ * LANGUAGE: the label is the app's own translation of the action
+ * (`ctx.listActions()`), re-read on a language switch.
  */
-import { Button, Codicon, Tip, haptic, useI18n } from '@hermes/plugin-sdk'
+import { haptic, host } from '@hermes/plugin-sdk'
+import { useEffect } from 'react'
 import { jsx } from 'react/jsx-runtime'
 
 const ID = 'browser-toggle'
 const ACTION_ID = 'view.showBrowser'
+export const ROUTE = '/browser-toggle'
+const FALLBACK_LABEL = 'Toggle browser'
+/** Ignore a second trigger this close to the first (remounts, double clicks). */
+const DEBOUNCE_MS = 400
+/** How long to wait for the history step back before forcing it. */
+const RETURN_TIMEOUT_MS = 300
 
 function isMac(platform) {
   return /mac/i.test(String(platform ?? (globalThis.navigator ? navigator.platform : '')))
 }
 
-/** The shipped binding of `view.showBrowser` as a KeyboardEventInit. */
+/** The shipped binding of `view.showBrowser` as a KeyboardEventInit (fallback path). */
 export function browserChordEventInit(platform) {
   const mac = isMac(platform)
   return { altKey: false, code: 'KeyL', ctrlKey: !mac, key: 'l', metaKey: mac, shiftKey: true }
-}
-
-/** Shortcut hint shown next to the label (display only). */
-export function browserHint(platform) {
-  return isMac(platform) ? '⌘⇧L' : 'Ctrl+Shift+L'
 }
 
 /** Press, then release, the shortcut's chord so the app runs the bound action. */
@@ -51,43 +57,105 @@ export function pressBrowserShortcut(platform) {
   return true
 }
 
-/** Localized label, falling back to the action id if the app has no string. */
-export function browserLabel(t) {
-  return t?.keybinds?.actions?.[ACTION_ID] ?? ACTION_ID
+/** Localized label from the app's own action list; falls back to English. */
+export function browserLabel(ctx) {
+  try {
+    const hit = ctx?.listActions?.().find(action => action.id === ACTION_ID)
+    if (hit?.label && hit.label !== ACTION_ID) return hit.label
+  } catch {
+    /* older host: no listActions */
+  }
+  return FALLBACK_LABEL
 }
 
-function BrowserToggleButton() {
-  const { t } = useI18n()
-  const label = browserLabel(t)
+/** Run the native browser toggle. Returns true when something was triggered. */
+export function toggleBrowser(ctx) {
+  if (typeof ctx?.runAction === 'function') {
+    const result = ctx.runAction(ACTION_ID)
+    if (result?.ok) return true
+    console.warn(`[${ID}] runAction refused:`, result?.error)
+  }
+  return pressBrowserShortcut()
+}
 
-  const tip = jsx('span', {
-    children: [label, jsx('span', { className: 'ms-2 opacity-55', children: browserHint() }, 'hint')]
-  })
+/** The route the main window shows now (HashRouter: it lives in location.hash). */
+export function currentRoute(hash = globalThis.location?.hash ?? '') {
+  return String(hash).replace(/^#/, '').split('?')[0] || '/'
+}
 
-  return jsx(Tip, {
-    label: tip,
-    placement: 'toolbar',
-    children: jsx(Button, {
-      'aria-label': label,
-      className:
-        'text-muted-foreground/85 hover:bg-(--ui-control-hover-background) hover:text-foreground bg-transparent select-none',
-      onClick: () => {
-        haptic('tap')
-        pressBrowserShortcut()
-      },
-      onPointerDown: event => event.stopPropagation(),
-      size: 'icon-titlebar',
-      type: 'button',
-      variant: 'ghost',
-      children: jsx(Codicon, { name: 'globe' })
-    })
-  })
+let lastRun = 0
+
+function claimRun() {
+  const now = Date.now()
+  if (now - lastRun < DEBOUNCE_MS) return false
+  lastRun = now
+  return true
+}
+
+/** Step back to where the user was, then toggle the browser there. */
+function returnAndToggle(ctx) {
+  if (!claimRun()) return
+  haptic?.('tap')
+
+  let done = false
+  const fire = () => {
+    if (done) return
+    done = true
+    window.removeEventListener('popstate', fire)
+    window.removeEventListener('hashchange', fire)
+    // One frame so the router has re-laid out the chat before the pane opens.
+    requestAnimationFrame(() => toggleBrowser(ctx))
+  }
+
+  window.addEventListener('popstate', fire)
+  window.addEventListener('hashchange', fire)
+
+  if (window.history.length > 1) window.history.back()
+
+  setTimeout(() => {
+    // No history to go back to (or the step did not land): go home instead.
+    if (currentRoute() === ROUTE) host.navigate('/')
+    fire()
+  }, RETURN_TIMEOUT_MS)
+}
+
+function BrowserTogglePage({ ctx }) {
+  useEffect(() => {
+    if (currentRoute() === ROUTE) {
+      returnAndToggle(ctx)
+    } else if (claimRun()) {
+      // Opened through "Open in split": the main route is untouched, just toggle.
+      toggleBrowser(ctx)
+    }
+  }, [])
+
+  return null
 }
 
 export default {
   id: ID,
   name: 'Browser toggle',
+  description: 'Globe button in the left rail that opens and hides the built-in browser (Ctrl+Shift+L).',
   register(ctx) {
-    ctx.register({ id: ID, area: 'titleBar.right', order: 100, render: BrowserToggleButton })
+    ctx.register({
+      id: 'page',
+      area: 'routes',
+      data: { path: ROUTE },
+      render: () => jsx(BrowserTogglePage, { ctx })
+    })
+
+    const registerNav = () =>
+      ctx.register({
+        id: 'nav',
+        area: 'sidebar.nav',
+        order: 1000,
+        data: { codicon: 'globe', label: browserLabel(ctx), path: ROUTE }
+      })
+
+    let disposeNav = registerNav()
+    ctx.i18n?.onLocaleChange?.(() => {
+      disposeNav?.()
+      disposeNav = registerNav()
+    })
   }
 }
