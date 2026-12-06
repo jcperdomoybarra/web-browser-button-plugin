@@ -1,5 +1,5 @@
 name: browser-toggle
-version: 2.0.1
-description: "Globe button that opens and hides the built-in browser, the same as Ctrl/Cmd+Shift+L: in the titlebar on the classic shell, in the left icon rail on the redesigned one. Front-end only: no agent calls, no network, no API keys."
+version: 2.1.0
+description: "Globe button in the status bar that opens and hides the built-in browser, the same as Ctrl/Cmd+Shift+L. Works on the classic and the redesigned shell. Front-end only: no agent calls, no network, no API keys."
 author: jcperdomoybarra
 requires_hermes: ">=0.21.6"
